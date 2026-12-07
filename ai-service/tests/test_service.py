@@ -94,6 +94,42 @@ def test_model_rewrites_follow_up_before_retrieval(monkeypatch):
     assert client.post('/agent/step', json=body).status_code == 502
 
 
+def test_path_evidence_retries_invalid_json_and_accepts_summaries_over_4000_chars():
+    from manual_jobs import InvalidModelReply, compact_evidence
+
+    facts = [f'src/Page{i}.vue：' + '界面细节' * 1200 for i in range(4)]
+    attempts = {}
+
+    async def summarize(batch, target, feedback):
+        key = batch[0]['path']
+        attempts[key] = attempts.get(key, 0) + 1
+        if key == '0' and not feedback:
+            raise InvalidModelReply('模型没有返回有效 JSON')
+        paths = [entry['text'].split('：', 1)[0] for entry in batch]
+        details = '路径细节' * 1100 if key == '2' else ''
+        return {'facts': '、'.join(paths) + '：打开资料列表' + details}
+
+    evidence = asyncio.run(compact_evidence(facts, 12000, summarize))
+    assert attempts == {'0': 2, '2': 1}
+    assert len(evidence[1]) > 4000
+    assert all(f'src/Page{i}.vue' in '、'.join(evidence) for i in range(4))
+    assert sum(map(len, evidence)) <= 12000
+
+
+def test_path_evidence_preserves_original_batch_when_model_cannot_summarize():
+    from manual_jobs import compact_evidence
+
+    facts = [f'src/Page{i}.vue：' + '路径细节' * 1375 for i in range(3)]
+
+    async def summarize(batch, target, feedback):
+        if batch[0]['path'] == '0':
+            return {'facts': []}
+        return {'facts': 'src/Page2.vue：打开资料列表'}
+
+    evidence = asyncio.run(compact_evidence(facts, 12000, summarize))
+    assert evidence == ['\n'.join(facts[:2]), 'src/Page2.vue：打开资料列表']
+
+
 def test_manual_login_validation_does_not_echo_invalid_credentials(monkeypatch):
     monkeypatch.setenv('SERVICE_TOKEN', 'test-token')
     client = TestClient(service.app, headers={'X-Service-Token': 'test-token'})

@@ -232,6 +232,38 @@ def chunks(files, budget):
         yield batch
 
 
+class InvalidModelReply(ManualError):
+    pass
+
+
+async def compact_evidence(facts, budget, summarize):
+    async def merge(batch):
+        original = '\n'.join(entry['text'] for entry in batch)
+        target = max(1, len(original) // 2)
+        feedback = ''
+        for _ in range(2):
+            try:
+                result = await summarize(batch, target, feedback)
+            except InvalidModelReply:
+                result = {}
+            value = result.get('facts')
+            if isinstance(value, str) and (value := value.strip()):
+                if len(value) < len(original):
+                    return value
+                feedback = '上一轮摘要未缩短原始证据，请合并重复内容。'
+            else:
+                feedback = '上一轮缺少有效的 facts。请在 facts 字段中返回非空字符串。'
+        return original
+
+    while (size := sum(map(len, facts))) > budget:
+        groups = list(chunks({str(i): fact for i, fact in enumerate(facts)}, budget))
+        reduced = await parallel_map(groups, 6, merge)
+        if sum(map(len, reduced)) >= size:
+            raise ManualError('路径证据超过可用长度，模型重试后仍未能进一步精简。请按模块拆分源码后重试。')
+        facts = reduced
+    return facts
+
+
 def validated_outline(raw):
     overview = raw['overview'].strip()
     modules = [Module.model_validate(item) for item in raw['modules']]
@@ -338,7 +370,7 @@ def router(auth, configured_model, model_chunks, model_object):
         except httpx.RequestError:
             raise ManualError(f'{task}：无法连接模型接口。') from None
         except (ValueError, TypeError, KeyError, IndexError):
-            raise ManualError(f'{task}：所配置模型没有返回有效 JSON。') from None
+            raise InvalidModelReply(f'{task}：所配置模型没有返回有效 JSON。') from None
         finally:
             log['receiving'] = False
 
@@ -434,21 +466,18 @@ def router(auth, configured_model, model_chunks, model_object):
 
             facts = await parallel_map(batches, 6, inspect)
             selection['groups'][side]['facts'] = facts
-            while sum(map(len, facts)) > max(12000, budget):
-                async def merge(batch):
-                    raw = await model(job, '路径证据汇总',
-                        '合并重复内容，保留各关键页面、来源路径、导航顺序和预期文字。返回 {"facts":"不超过4000字"}。', batch)
-                    value = raw.get('facts')
-                    if not isinstance(value, str) or not 1 <= len(value.strip()) <= 4000:
-                        raise ManualError('路径证据汇总无效。')
-                    return value
+            evidence_budget = max(12000, budget)
+            if sum(map(len, facts)) > evidence_budget:
+                event(job, 0, f'正在精简{label}源码的路径证据，保留可核对的页面和操作。')
 
-                groups = list(chunks({str(i): fact for i, fact in enumerate(facts)}, max(12000, budget)))
-                reduced = await parallel_map(groups, 6, merge)
-                if sum(map(len, reduced)) >= sum(map(len, facts)):
-                    raise ManualError('路径证据过长，请按模块拆分。')
-                facts = reduced
-            selection['groups'][side]['evidence'] = facts
+            async def summarize(batch, target, feedback):
+                return await model(job, '路径证据汇总',
+                    f'合并重复内容，逐字保留源码相对路径和关键可见文字，按顺序保留页面导航步骤。'
+                    f'优先记录可直接核对的页面、操作和前置条件。返回 {{"facts":"摘要"}}，'
+                    f'facts 必须为非空字符串，建议约 {target} 个字符。优先保留关键证据。{feedback}',
+                    batch)
+
+            selection['groups'][side]['evidence'] = await compact_evidence(facts, evidence_budget, summarize)
         job.status = 'source_ready'
 
     async def analyze(job, login):
