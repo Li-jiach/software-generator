@@ -106,7 +106,19 @@ class ManualJobController {
             throw new ApiException(422,"请先由管理员保存本项目的截图入口，再开始分析。");
         if (!Boolean.TRUE.equals(body.get("browserReady")))
             throw new ApiException(422,"请先勾选 Chrome 测试站点确认。");
-        return new LinkedHashMap<>(Map.of("url", url, "browserReady", true));
+        var settings = new LinkedHashMap<String,Object>(Map.of("url", url, "browserReady", true));
+        addLogin(settings, body);
+        return settings;
+    }
+
+    private void addLogin(Map<String,Object> settings, Map<String,Object> body) {
+        if (body == null || body.get("login") == null) return;
+        if (!(body.get("login") instanceof Map<?,?> login)
+                || !(login.get("username") instanceof String username) || username.isBlank() || username.length() > 256
+                || !(login.get("password") instanceof String password) || password.isEmpty() || password.length() > 1024) {
+            throw new ApiException(422,"请填写有效的测试站点账号和密码。");
+        }
+        settings.put("login", Map.of("username", username, "password", password));
     }
 
     Map<String,Object> sourceMetadata(String id, String owner, Map<String,Object> body) {
@@ -138,8 +150,11 @@ class ManualJobController {
     }
 
     @PostMapping("/{job}/capture")
-    Object capture(@PathVariable String id, @PathVariable UUID job, HttpServletRequest request) {
-        return ai.request("POST",path(job)+"/capture",Map.of("owner",owner(id,request),"url",savedUrl(id)));
+    Object capture(@PathVariable String id, @PathVariable UUID job,
+                   @RequestBody(required=false) Map<String,Object> body, HttpServletRequest request) {
+        var settings = new LinkedHashMap<String,Object>(Map.of("owner", owner(id, request), "url", savedUrl(id)));
+        addLogin(settings, body);
+        return ai.request("POST", path(job) + "/capture", settings);
     }
 
     @DeleteMapping("/{job}")

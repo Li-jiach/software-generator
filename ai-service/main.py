@@ -41,6 +41,7 @@ class ModelConfig(BaseModel):
     model: str = Field(default="", max_length=200)
     reasoning_effort: Literal["default", "none", "minimal", "low", "medium", "high", "xhigh"] = "default"
     timeout_seconds: int = Field(default=120, ge=10, le=300)
+    capture_workers: int = Field(default=3, ge=1, le=8, strict=True)
     max_context_chars: int = Field(default=16000, ge=2000, le=40000)
 
     @field_validator("base_url")

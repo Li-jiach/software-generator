@@ -25,7 +25,7 @@
 | GET `/projects/{id}/reuse/{sourceId}` | 读取已授权历史填报字段 |
 | GET `/notifications` | 管理员查看待核实项，其他用户查看可访问项目的待修改项 |
 | GET/POST `/projects/{id}/manual-jobs` | 获取本账号在本项目的最近一次任务；以 `fileId`、`url`、`browserReady` 创建任务 |
-| POST `/projects/{id}/manual-jobs/preflight` | 以 `url`、`browserReady` 测试已保存的入口、Chrome 开发者工具连接及免登录访问 |
+| POST `/projects/{id}/manual-jobs/preflight` | 以 `url`、`browserReady` 测试已保存的入口、Chrome 开发者工具连接及站点访问 |
 | POST `/projects/{id}/manual-jobs/source` | 以 `fileId`、`url`、`browserReady` 发起源码分析，服务端测试通过后才创建任务 |
 | POST `/projects/{id}/manual-jobs/reset` | 停止当前账号在本项目的生成任务，并清空页面显示的任务状态 |
 | POST `/projects/{id}/manual-jobs/{job}/generate` | 以 `url`、`browserReady` 继续已完成的源码分析任务，自动生成截图计划并截图 |
@@ -38,6 +38,8 @@
 | POST `/assistant/config/test` | 管理员测试模型连接 |
 | GET/POST `/assistant/knowledge` | 知识资料查询、管理员新增 |
 | PUT/DELETE `/assistant/knowledge/{id}` | 管理员编辑或停用资料 |
+
+需要登录的测试站点可在预检、创建、源码分析、生成和重试截图请求中传入 `login`，包含 `username` 和 `password`。服务端仅为对应的本机站点登录使用该凭据。
 
 表单状态：draft → submitted → approved；审核退回为returned，可修改后重新提交。审核中禁止编辑。已审核字段值改变后不再显示其原通过状态，表单回到draft。项目修改通过revision避免多人覆盖，冲突返回409。
 

@@ -3,6 +3,7 @@
   "api_key": "",
   "model": "",
   "reasoning_effort": "default",
+  "capture_workers": 3,
   "timeout_seconds": 120,
   "max_context_chars": 16000
 }

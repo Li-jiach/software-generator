@@ -19,10 +19,15 @@ const manual=ref(null)
 const logPane=ref(null)
 const followLog=ref(true)
 const url=ref(''), savedUrl=ref(''), loadingSettings=ref(true)
+const siteUsername=ref(''), sitePassword=ref('')
+const credentialsReady=computed(()=>Boolean(siteUsername.value.trim())===Boolean(sitePassword.value))
+const loginFields=()=>siteUsername.value.trim()&&sitePassword.value?
+ {login:{username:siteUsername.value.trim(),password:sitePassword.value}}:{}
+const browserSettings=()=>({url:savedUrl.value,browserReady:ready.value,...loginFields()})
 const testingSite=ref(false), testedUrl=ref(''), siteError=ref('')
-const canTestSite=computed(()=>ready.value&&!!savedUrl.value&&url.value.trim()===savedUrl.value)
+const canTestSite=computed(()=>ready.value&&credentialsReady.value&&!!savedUrl.value&&url.value.trim()===savedUrl.value)
 const sitePassed=computed(()=>canTestSite.value&&testedUrl.value===savedUrl.value)
-watch([ready,url,savedUrl],()=>{testedUrl.value='';siteError.value=''},{flush:'sync'})
+watch([ready,url,savedUrl,siteUsername,sitePassword],()=>{testedUrl.value='';siteError.value=''},{flush:'sync'})
 const sourceGroups={frontend:'前端',backend:'后端'}
 const phases=['源码分析','功能目录','页面路径','主要操作','实景截图','Word 手册']
 const stateNames={running:'进行中',source_ready:'源码分析完成',review:'准备截图',complete:'已完成',failed:'失败',cancelled:'已停止'}
@@ -64,6 +69,9 @@ function apply(next){
  if(next?.id!==job.value?.id){
   followLog.value=true
   downloaded.value=Boolean(next?.id&&sessionStorage.getItem(downloadKey(next.id)))
+ }
+ if(next?.status==='complete'&&job.value?.status!=='complete'){
+  siteUsername.value=sitePassword.value=''
  }
  job.value=next
  clearTimeout(timer)
@@ -179,7 +187,7 @@ async function testSite(){
  siteError.value=''
  const entry=savedUrl.value
  try{
-  await api(`${path.value}/preflight`,{method:'POST',body:{url:entry,browserReady:ready.value}})
+  await api(`${path.value}/preflight`,{method:'POST',body:browserSettings()})
   if(!disposed&&canTestSite.value&&savedUrl.value===entry)testedUrl.value=entry
  }catch(e){if(!disposed)siteError.value=e.message}
  finally{testingSite.value=false}
@@ -191,7 +199,7 @@ function startAnalysis(){
   archiving.value=Boolean(source.files)
   try{
    const attachmentId=source.fileId||await uploadArchive(await folderArchive(source.files),source.name)
-   const next=await api(`${path.value}/source`,{method:'POST',body:{fileId:attachmentId,url:savedUrl.value,browserReady:ready.value}}).catch(error=>{
+   const next=await api(`${path.value}/source`,{method:'POST',body:{fileId:attachmentId,...browserSettings()}}).catch(error=>{
     if(error.status===422){testedUrl.value='';siteError.value=error.message}
     throw error
    })
@@ -226,7 +234,7 @@ async function generate(){
  planning.value=true
  try{
   await command(()=>api(`${path.value}/${job.value.id}/generate`,{
-   method:'POST',body:{url:url.value.trim(),browserReady:ready.value}
+   method:'POST',body:browserSettings()
   }))
  }finally{planning.value=false}
 }
@@ -238,6 +246,7 @@ function reset(){
   finalFile.value=null
   lastPlanJobId.value=null
   ready.value=false
+  siteUsername.value=sitePassword.value=''
   followLog.value=true
   emit('notify','生成状态已重置。')
   return null
@@ -266,13 +275,16 @@ onUnmounted(()=>{disposed=true;clearTimeout(timer)})
 <template>
   <section class="manual-section">
    <h2 class="panel-title">生成设置</h2>
-   <fieldset :disabled="pending||active||loadingSettings||testingSite" class="manual-inputs">
-    <div class="field full"><label for="manual-url">本机测试站点入口</label><input id="manual-url" v-model="url" type="url" placeholder="http://127.0.0.1:3000/" maxlength="500" :readonly="user.role!=='admin'"/><small v-if="user.role!=='admin'&&!savedUrl" class="muted">请联系管理员设置本项目的测试站点入口。</small></div>
+   <fieldset :disabled="pending||loadingSettings||testingSite" class="manual-inputs">
+    <div class="field full"><label for="manual-url">本机测试站点入口</label><input id="manual-url" v-model="url" type="url" placeholder="http://127.0.0.1:3000/" maxlength="500" :readonly="user.role!=='admin'||active"/><small v-if="user.role!=='admin'&&!savedUrl" class="muted">请联系管理员设置本项目的测试站点入口。</small></div>
+    <div class="field"><label for="manual-site-account">测试站点账号</label><input id="manual-site-account" v-model="siteUsername" type="text" autocomplete="off" maxlength="256" placeholder="站点需要登录时填写"/></div>
+    <div class="field"><label for="manual-site-password">测试站点密码</label><input id="manual-site-password" v-model="sitePassword" type="password" autocomplete="new-password" maxlength="1024" placeholder="站点需要登录时填写"/></div>
     <div class="full actions">
-     <label class="manual-verify"><input v-model="ready" type="checkbox" required/> 已在 Google Chrome 中打开测试站点，确认开发者工具可用，且无需登录即可访问</label>
-     <button type="button" class="btn btn-sm" :disabled="!canTestSite" @click="testSite">{{testingSite?'正在测试站点…':'测试站点'}}</button>
+     <label class="manual-verify"><input v-model="ready" type="checkbox" :disabled="active" required/> 已在 Google Chrome 中打开测试站点，确认开发者工具可用</label>
+     <button type="button" class="btn btn-sm" :disabled="active||!canTestSite" @click="testSite">{{testingSite?'正在测试站点…':'测试站点'}}</button>
      <button type="button" class="btn btn-sm" aria-haspopup="dialog" @click="devtoolsGuide.showModal()">查看开发者模式打开方式</button>
     </div>
+    <p v-if="!credentialsReady" class="full field-error">请同时填写测试站点账号和密码。</p>
     <p v-if="sitePassed" class="full muted" role="status">测试通过，可以开始分析。</p>
     <p v-if="siteError" class="full field-error" role="alert">{{siteError}}</p>
    </fieldset>
@@ -287,7 +299,7 @@ onUnmounted(()=>{disposed=true;clearTimeout(timer)})
     <button type="button" class="btn" :disabled="pending||loadingSettings||testingSite||!(job||sourceSelected||ready)" @click="reset"><RotateCcw :size="14"/> 重置状态</button>
     <button v-if="job?.status==='failed'&&canGenerate" type="button" class="btn btn-primary" :disabled="pending||!canContinue" @click="generate">重试当前步骤</button>
     <template v-if="result.shots">
-     <button v-if="canRetryCapture" type="button" class="btn btn-primary" :disabled="pending" @click="command(()=>api(`${path}/${job.id}/capture`,{method:'POST'}))"><Camera :size="15"/> 重试当前步骤</button>
+     <button v-if="canRetryCapture" type="button" class="btn btn-primary" :disabled="pending||!credentialsReady" @click="command(()=>api(`${path}/${job.id}/capture`,{method:'POST',body:loginFields()}))"><Camera :size="15"/> 重试当前步骤</button>
      <button v-if="job.status==='complete'" type="button" class="btn btn-primary" :disabled="downloading" @click="downloadDialog.showModal()"><Download :size="15"/> 下载 Word 手册</button>
     </template>
     <input ref="finalInput" type="file" accept=".docx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden @change="uploadFinal"/>
@@ -316,7 +328,7 @@ onUnmounted(()=>{disposed=true;clearTimeout(timer)})
    </div>
    <div class="modal-body">
     <ol>
-     <li>在 Google Chrome 中打开本机测试站点，确认无需登录即可访问。</li>
+     <li>在 Google Chrome 中打开本机测试站点。站点需要登录时，在生成设置中填写测试账号和密码。</li>
      <li>点击 Chrome 右上角的「⋮」，选择「更多工具」→「开发者工具」。也可以使用快捷键。
       <ul>
        <li>Windows / Linux：<kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>I</kbd>，或 <kbd>F12</kbd></li>
@@ -396,7 +408,7 @@ onUnmounted(()=>{disposed=true;clearTimeout(timer)})
    </details>
    <details v-if="skippedCaptures.length" open>
     <summary>Word 中待补的截图 · {{skippedCaptures.length}} 项</summary>
-    <ul><li v-for="shot in skippedCaptures" :key="shot.id" class="manual-result"><strong>{{shot.title}}</strong><p>{{shot.reason}}</p></li></ul>
+    <ul><li v-for="shot in skippedCaptures" :key="shot.id" class="manual-result"><strong>{{shot.title}}</strong><p>{{shot.reason}}</p><p>请手动截图并补入 Word。预期路径：{{shot.path}}，画面应显示「{{shot.visibleText}}」。</p></li></ul>
    </details>
   </section>
 </template>

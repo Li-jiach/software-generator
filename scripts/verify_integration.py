@@ -12,6 +12,7 @@ import threading
 import tempfile
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from init_db import ROOT, load_env
@@ -30,6 +31,8 @@ stall_review = threading.Event()
 review_is_stalled = threading.Event()
 release_review = threading.Event()
 server = None
+site_login = {'username': 'manual-fixture-user', 'password': 'manual-fixture-password-with-trailing-space '}
+site_login_attempts = []
 
 
 def expect(condition, description):
@@ -45,17 +48,42 @@ def request(client, method, path, expected=200, **kwargs):
 
 
 class Provider(BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path != '/fixture':
-            self.send_error(404)
-            return
-        body = FIXTURE.encode()
-        self.send_response(200)
+    def send_page(self, body, status=200):
+        self.send_response(status)
         self.send_header('Content-Type', 'text/html; charset=UTF-8')
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(body.encode())
+
+    def redirect(self, location, cookie=None):
+        self.send_response(303)
+        self.send_header('Location', location)
+        if cookie:
+            self.send_header('Set-Cookie', cookie)
+        self.end_headers()
+
+    def do_GET(self):
+        if self.path == '/login':
+            self.send_page(LOGIN_FORM)
+        elif self.path == '/protected-fixture':
+            if 'manual_fixture_session=authenticated' in self.headers.get('Cookie', ''):
+                self.send_page(FIXTURE)
+            else:
+                self.redirect('/login')
+        elif self.path == '/fixture':
+            self.send_page(FIXTURE)
+        else:
+            self.send_error(404)
 
     def do_POST(self):
+        if self.path == '/login':
+            fields = parse_qs(self.rfile.read(int(self.headers['Content-Length'])).decode())
+            valid = fields == {key: [value] for key, value in site_login.items()}
+            site_login_attempts.append(valid)
+            if valid:
+                self.redirect('/protected-fixture', 'manual_fixture_session=authenticated; Path=/; HttpOnly')
+            else:
+                self.send_page(LOGIN_FORM, status=401)
+            return
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         seen.append((self.path, payload))
         content="根据已提供资料，申请材料包括申请表、鉴别材料和权属证明。[1]"
@@ -166,11 +194,18 @@ class Provider(BaseHTTPRequestHandler):
         pass
 
 
+LOGIN_FORM = """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>测试站点登录</title>
+<form action="/login" method="post">
+  <label>账号 <input name="username" autocomplete="username" required></label>
+  <label>密码 <input name="password" type="password" autocomplete="current-password" required></label>
+  <button type="submit">登录</button>
+</form></html>"""
+
 FIXTURE = '''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>联调测试站点</title>
 <style>body{font:22px sans-serif;color:#26344b;background:#f2f6fa;margin:0}nav{background:#1d3457;color:white;padding:32px}
 main{margin:68px auto;width:850px;background:white;padding:52px}button{padding:12px 24px}dialog{border:1px solid #8797b0;padding:40px}</style></head>
 <body><nav>联调测试站点</nav><main><section id="home"><h1>项目首页</h1><button id="list">资料列表</button></section>
-<section id="materials" hidden><h1>资料管理</h1><p>查看项目资料与文件版本。</p><button id="open-detail">查看详情</button></section></main>
+<section id="materials" hidden><h1>资料管理</h1><p>查看项目资料与文件版本。</p><button id="open-detail">查看详情</button> <div role="region" aria-label="补充信息区" style="display:inline-block"><button>查看补充信息</button></div></section></main>
 <dialog id="detail"><h2>版本详情</h2><p>首次提交 · V1.0</p></dialog>
 <script>const byId=id=>document.getElementById(id);byId('list').onclick=()=>{byId('home').hidden=true;byId('materials').hidden=false};
 byId('open-detail').onclick=()=>byId('detail').showModal();</script></body></html>'''
@@ -178,7 +213,6 @@ byId('open-detail').onclick=()=>byId('detail').showModal();</script></body></htm
 
 def manual_response(task, data):
     navigate = {'role': 'button', 'label': '资料列表'}
-    detail = {'role': 'button', 'label': '查看详情'}
     pages = [
         {'id': 'home', 'moduleId': 'workspace', 'title': '项目首页', 'description': '资料入口。',
          'source': '项目样例/index.html', 'steps': [], 'visibleText': '项目首页'},
@@ -188,15 +222,29 @@ def manual_response(task, data):
          'source': '项目样例/index.html', 'steps': [navigate], 'visibleText': '资料管理'},
     ]
     match task:
+        case '软著功能分析':
+            assert 'basic' in data
+            return {'summary': '查阅项目资料和版本。'}
+        case '编写访问脚本':
+            assert len(data['paths']) == 3
+            return {'steps': data['target']['steps']}
+        case '重新解析导航路径':
+            assert data['error'] and data['evidence']
+            return {'path': '从测试入口按原导航重新进入，核对目标画面。'}
+        case '手册图文校对':
+            assert sum(len(page['figures']) for page in data) == 6
+            return {'changes': {}}
         case '目录文件分类':
             assert set(data['directory']) == {'项目样例/index.html','项目样例/backend/ProjectController.java','项目样例/tools/demo.py'}
             return {'frontend': ['项目样例/index.html'], 'backend': ['项目样例/backend/ProjectController.java'],
                     'other': ['项目样例/tools/demo.py']}
         case '前端源码分析':
+            data = data['files']
             assert {entry['path'] for entry in data} == {'项目样例/index.html'}
             assert any('版本详情' in entry['text'] for entry in data)
             return {'facts': 'index.html 含项目首页、资料管理和版本详情对话框。'}
         case '后端源码分析':
+            data = data['files']
             assert {entry['path'] for entry in data} == {'项目样例/backend/ProjectController.java'}
             assert any('ProjectController' in entry['text'] for entry in data)
             return {'facts': 'ProjectController.java 声明了项目控制器。'}
@@ -210,21 +258,25 @@ def manual_response(task, data):
             return {'pages': pages}
         case '主要功能操作':
             return {'operations': [{'id': 'detail', 'pageId': 'list', 'title': '查看版本详情',
-                                    'description': '弹窗显示版本信息。', 'instructions': ['点击查看详情。', '读取版本记录。'], 'capture': True},
+                                    'description': '弹窗显示版本信息。', 'instructions': ['点击查看详情。', '读取版本记录。'], 'capture': True,
+                                    'controlRole': 'button', 'controlLabel': '查看详情'},
                                    {'id': 'log-detail', 'pageId': 'list', 'title': '展开日志详情',
-                                    'description': '有日志时可展开详情。', 'instructions': ['点击日志条目。'], 'capture': True},
+                                    'description': '有日志时可展开详情。', 'instructions': ['点击日志条目。'], 'capture': True,
+                                    'controlRole': 'button', 'controlLabel': '日志条目'},
                                    {'id': 'error-detail', 'pageId': 'unreachable', 'title': '异常详情',
-                                    'description': '查看异常详情。', 'instructions': ['点击查看错误详情。'], 'capture': True},
+                                    'description': '查看异常详情。', 'instructions': ['点击查看错误详情。'], 'capture': True,
+                                    'controlRole': 'button', 'controlLabel': '查看错误详情'},
                                    {'id': 'rejected-detail', 'pageId': 'list', 'title': '版本详情补充视图',
-                                    'description': '查看版本详情。', 'instructions': ['点击查看详情。'], 'capture': True}]}
+                                    'description': '查看补充信息。', 'instructions': ['点击查看补充信息。'], 'capture': True,
+                                    'controlRole': 'region', 'controlLabel': '补充信息区'}]}
         case '截图脚本计划':
-            targets = [{'operationId': 'detail', 'steps': [detail], 'visibleText': '版本详情'},
-                       {'operationId': 'error-detail', 'steps': [{'role': 'button', 'label': '查看错误详情'}],
+            targets = [{'operationId': 'detail', 'steps': [], 'visibleText': '资料管理'},
+                       {'operationId': 'error-detail', 'steps': [{'role': 'button', 'label': '错误列表'}],
                         'visibleText': '详细错误'},
-                       {'operationId': 'rejected-detail', 'steps': [detail], 'visibleText': '版本详情'}]
+                       {'operationId': 'rejected-detail', 'steps': [], 'visibleText': '资料管理'}]
             if 'validationFeedback' not in data:
-                return {'targets': targets + [{'operationId': 'log-detail', 'steps': [], 'visibleText': '暂无日志'}]}
-            assert 'targets.3.steps (too_short)' in data['validationFeedback']
+                return {'targets': targets}
+            assert '缺少：log-detail' in data['validationFeedback']
             return {'targets': targets, 'skipped': [{'operationId': 'log-detail', 'cause': 'missing_data',
                                                      'reason': '初始状态没有可展开的日志条目。'}]}
         case '截图核验':
@@ -321,6 +373,12 @@ def start_manual_from_folder(client, project_id):
             ready.check()
             expect(start.is_disabled(), 'Chrome confirmation alone does not enable analysis')
             test.click()
+            page.get_by_role('alert').filter(has_text='测试站点需要登录').wait_for()
+            expect(start.is_disabled(), 'a protected site requests credentials before enabling analysis')
+            page.get_by_label('测试站点账号', exact=True).fill(site_login['username'])
+            expect(test.is_disabled(), 'site testing requires both credential fields when one is filled')
+            page.get_by_label('测试站点密码', exact=True).fill(site_login['password'])
+            test.click()
             page.get_by_text('测试通过，可以开始分析。', exact=True).wait_for()
             with page.expect_response(lambda response: response.url.endswith('/manual-jobs/source')
                                       and response.request.method == 'POST') as response:
@@ -344,8 +402,8 @@ def start_manual_from_folder(client, project_id):
             results.locator('summary').first.click()
             page.get_by_text('前端分析 ·', exact=False).click()
             page.get_by_text('后端分析 ·', exact=False).click()
-            page.get_by_text('index.html 含项目首页、资料管理和版本详情对话框。', exact=True).wait_for()
-            page.get_by_text('ProjectController.java 声明了项目控制器。', exact=True).wait_for()
+            page.get_by_text('项目样例/index.html：index.html 含项目首页、资料管理和版本详情对话框。', exact=True).wait_for()
+            page.get_by_text('项目样例/backend/ProjectController.java：ProjectController.java 声明了项目控制器。', exact=True).wait_for()
             expect('PRIVATE_MODEL_REASONING' not in logs.inner_text() and '前端源码分析' in logs.inner_text(),
                    'manual log retains model replies without private reasoning content')
             expect(page.get_by_role('button', name='生成截图计划', exact=True).count() == 0,
@@ -1008,7 +1066,7 @@ try:
     assert all(existing.get(k) == v for k, v in expected_config.items()), '请将集成测试指向预先配置隔离模型的 Java/Python 实例。'
     server = ThreadingHTTPServer(("127.0.0.1", int(os.getenv('TEST_PROVIDER_PORT', '18220'))), Provider)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    cfg = {"base_url": f"http://127.0.0.1:{server.server_port}/v1", "api_key": "integration-only-secret", "model": "integration-test-model", "reasoning_effort": "high"}
+    cfg = {"base_url": f"http://127.0.0.1:{server.server_port}/v1", "api_key": "integration-only-secret", "model": "integration-test-model", "capture_workers": 2, "reasoning_effort": "high"}
     result = request(admin, "PUT", "/assistant/config", json=cfg).json()
     expect(result["api_key_set"] and "api_key" not in result, "API key is write-only")
     answer = request(research, "POST", "/assistant/chat", json={"projectId": pid, "scope": "project", "question": "源程序每页要求多少行？"}).json()
@@ -1044,6 +1102,14 @@ try:
     request(office, 'POST', jobs+'/source', expected=422, json={**job_body, 'url': missing_site})
     expect(request(office, 'GET', jobs).json()['job'] is None, 'an unreachable site cannot create a source job')
     request(admin, 'PUT', settings, json={'url': job_body['url']})
+    request(office, 'POST', jobs+'/preflight', json={'url': job_body['url'], 'browserReady': True})
+    job_body = {**job_body, 'url': job_body['url'].replace('/fixture', '/protected-fixture'), 'login': site_login}
+    request(admin, 'PUT', settings, json={'url': job_body['url']})
+    wrong = {**site_login, 'password': 'incorrect-synthetic-password'}
+    bad = request(office, 'POST', jobs+'/preflight', expected=422, json={**job_body, 'login': wrong})
+    expect('登录未成功' in bad.text and wrong['password'] not in bad.text and site_login_attempts == [False],
+           'invalid credentials are rejected without being echoed')
+    request(office, 'POST', jobs+'/preflight', expected=422, json={**job_body, 'login': {'username': site_login['username']}})
     start_index = len(seen)
     vision_start = len(seen)
     stall_review.set()
@@ -1077,6 +1143,8 @@ try:
             browser = playwright.chromium.launch(**chrome_executable())
             try:
                 page = project_page(browser, office, pid, 'source')
+                page.get_by_label('测试站点账号', exact=True).fill(site_login['username'])
+                page.get_by_label('测试站点密码', exact=True).fill(site_login['password'])
                 with page.expect_response(lambda response: response.url.endswith(job_path + '/capture')
                                           and response.request.method == 'POST') as response:
                     page.get_by_role('button', name='重试当前步骤').click()
@@ -1092,9 +1160,18 @@ try:
     finished = await_job(office, job_path, 'complete')
     expect(finished['result']['captured'] == 3 and {e['stage'] for e in finished['events']} == set(range(6)),
            'all six stages report progress and real browser screenshots')
+    expect(site_login_attempts == [False, True, True, True, True, True],
+           'preflight, source, planning, capture and retry each log in once for all screenshot windows')
+    expected_secrets = tuple(site_login.values())
+    expect(all(secret not in json.dumps(finished, ensure_ascii=False) for secret in expected_secrets)
+           and all(secret not in json.dumps(payload, ensure_ascii=False)
+                   for _, payload in seen[start_index:] for secret in expected_secrets)
+           and request(office, 'GET', settings).json() == {'url': job_body['url']},
+           'test credentials are absent from persisted settings, task responses and model requests')
     skipped = finished['result']['unreachableShots']
     expect([(s['title'], s['operationId']) for s in skipped] == [('服务异常页', None), ('异常详情', 'error-detail')]
-           and '验收文字' in skipped[0]['reason'] and '所属页面无法到达' in skipped[1]['reason'],
+           and '验收文字' in skipped[0]['reason'] and '无法点击' in skipped[1]['reason']
+           and all(item['image'] is None and item['path'] for item in skipped),
            'an unreachable page and its dependent operation are skipped without interrupting reachable targets')
     expect([(s['operationId'], '复核仍未通过' in s['reason']) for s in finished['result']['failedShots']]
            == [('rejected-detail', True)],
@@ -1115,13 +1192,36 @@ try:
     reviews = [payload['messages'][-1]['content'] for _, payload in seen[vision_start:]
                if payload['messages'][0]['content'].startswith('操作手册任务：截图核验。')]
     requests = [json.loads(parts[0]['text']) for parts in reviews]
-    expect([(item['target'], item['attempt'], item['viewport']) for item in requests] ==
+    expect(sorted((item['target'], item['attempt'], item['viewport']) for item in requests) == sorted(
            [('项目首页', 1, 'default'), ('资料管理', 1, 'default'), ('资料管理', 1, 'default'), ('查看版本详情', 1, 'default'),
             ('查看版本详情', 2, 'wide'), ('版本详情补充视图', 1, 'default'),
-            ('版本详情补充视图', 2, 'wide'), ('版本详情补充视图', 3, 'focus')],
+            ('版本详情补充视图', 2, 'wide'), ('版本详情补充视图', 3, 'focus')]),
            'rejected screenshots get bounded retakes and subsequent approved screenshots are retained')
     rejected_image, approved_image = [base64.b64decode(parts[1]['image_url']['url'].split(',', 1)[1])
-                                      for parts in reviews[3:5]]
+                                      for parts in reviews if json.loads(parts[0]['text'])['target'] == '查看版本详情']
+    from PIL import Image, ImageChops
+
+    def reviewed_screenshot(title):
+        parts = next(parts for parts in reviews if json.loads(parts[0]['text'])['target'] == title)
+        return Image.open(io.BytesIO(base64.b64decode(parts[1]['image_url']['url'].split(',', 1)[1])))
+
+    page_image = reviewed_screenshot('资料管理')
+    first_operation = reviewed_screenshot('查看版本详情')
+    second_operation = reviewed_screenshot('版本详情补充视图')
+    expect(page_image.size == first_operation.size == second_operation.size == (1366, 900),
+           'page and operation images keep the full viewport')
+    first_difference = ImageChops.difference(page_image, first_operation).getbbox()
+    second_difference = ImageChops.difference(page_image, second_operation).getbbox()
+    expect(first_difference and second_difference
+           and first_difference[0] < second_difference[0]
+           and abs(first_difference[1] - second_difference[1]) <= 8
+           and max(first_difference[2], second_difference[2]) - min(first_difference[0], second_difference[0]) < 320
+           and all(any(r > 200 and g < 40 and b < 40
+                       for r, g, b in (image.getpixel((x, y))
+                                       for y in range(bounds[1], bounds[3])
+                                       for x in range(bounds[0], bounds[2])))
+                   for image, bounds in [(first_operation, first_difference), (second_operation, second_difference)]),
+           'the same page view is used with distinct red boxes for different operations')
     with zipfile.ZipFile(io.BytesIO(word.content)) as archive:
         media = [archive.read(name) for name in archive.namelist() if name.startswith('word/media/')]
     expect(approved_image in media and rejected_image not in media and approved_image != rejected_image,
@@ -1198,6 +1298,7 @@ try:
     expect(request(office, 'GET', active_path).json()['status'] == 'cancelled'
            and request(office, 'GET', jobs).json()['job'] is None,
            'reset stops an active task and does not revive older jobs')
+    request(admin, 'PUT', '/assistant/config', json={**cfg, 'capture_workers': 4})
     force_vision_rejection.set()
     try:
         blank_job = request(office, 'POST', jobs, json={**job_body, 'fileId': archive_id}).json()

@@ -92,3 +92,107 @@ def test_model_rewrites_follow_up_before_retrieval(monkeypatch):
     answer = client.post('/chat', json={**body, **plan.json()['args']})
     assert answer.json()['sources'][0]['id'] == 'rule' and '50行' in called[1][0]['content']
     assert client.post('/agent/step', json=body).status_code == 502
+
+
+def test_manual_login_validation_does_not_echo_invalid_credentials(monkeypatch):
+    monkeypatch.setenv('SERVICE_TOKEN', 'test-token')
+    client = TestClient(service.app, headers={'X-Service-Token': 'test-token'})
+    password = 'synthetic-secret-' * 100
+    response = client.post('/manual/jobs/preflight', json={
+        'owner': 'user:project',
+        'url': 'http://127.0.0.1:3000/',
+        'browserReady': True,
+        'login': {'username': 'fixture-user', 'password': password},
+    })
+    assert response.status_code == 422
+    assert 'synthetic-secret-' not in response.text
+
+
+def test_parallel_jobs_share_window_limit_and_preserve_order():
+    from manual_capture import WindowPool, parallel_map
+
+    async def run():
+        pool = WindowPool()
+        peak = 0
+
+        async def work(index):
+            nonlocal peak
+            async with pool.slot(lambda: 2):
+                peak = max(peak, pool.active)
+                await asyncio.sleep(0.001 * (4 - index))
+                return index
+
+        items = list(range(5))
+        results = await asyncio.gather(*(parallel_map(items, 4, work) for _ in range(2)))
+        assert results == [items, items]
+        assert peak == 2 and pool.active == 0
+
+    asyncio.run(run())
+
+
+def test_highlight_box_limits_padding_and_clamps_to_viewport():
+    from manual_capture import highlight_box
+
+    assert highlight_box({'x': 100, 'y': 50, 'width': 200, 'height': 100},
+                         {'width': 500, 'height': 400}) == {
+        'x': 88, 'y': 40, 'width': 224, 'height': 120,
+    }
+    assert highlight_box({'x': 0, 'y': 0, 'width': 50, 'height': 30},
+                         {'width': 100, 'height': 100}) == {
+        'x': 0, 'y': 0, 'width': 55, 'height': 33,
+    }
+    assert highlight_box(None, {'width': 100, 'height': 100}) is None
+
+
+def test_screenshot_reuses_full_viewport_for_independent_operation_highlights():
+    from io import BytesIO
+
+    from PIL import Image
+    from manual_capture import render_screenshot
+
+    source = BytesIO()
+    Image.new('RGB', (200, 120), 'white').save(source, format='PNG')
+    boxes = [
+        {'x': 20, 'y': 30, 'width': 40, 'height': 20},
+        {'x': 120, 'y': 70, 'width': 40, 'height': 20},
+    ]
+    for index, box in enumerate(boxes):
+        with Image.open(BytesIO(render_screenshot(source.getvalue(), box))) as result:
+            assert result.size == (200, 120)
+            r, g, b = result.getpixel((box['x'] + 10, box['y'] + 1))
+            assert r > 200 and g < 40 and b < 40
+            other = boxes[1 - index]
+            assert result.getpixel((other['x'] + 10, other['y'] + 1)) == (255, 255, 255)
+            assert result.getpixel((0, 0)) == (255, 255, 255)
+
+
+def test_operation_screenshot_focuses_control_without_clicking_it():
+    from manual_capture import Shot
+    from manual_jobs import Operation, Page, validate_plan
+
+    page = Page(id='home', moduleId='main', title='首页', description='首页内容', source='src/home.vue',
+                steps=[], visibleText='欢迎使用')
+    operation = Operation(id='open-report', pageId='home', title='查看报表', description='进入报表页',
+                          instructions=['点击查看报表'], capture=True, controlRole='button',
+                          controlLabel='查看报表', captureCause=None, captureReason=None)
+    shots = [
+        Shot(id='page-1', pageId='home', title='首页', steps=[], visibleText='欢迎使用'),
+        Shot(id='operation-1', pageId='home', operationId='open-report', title='查看报表',
+             steps=[], visibleText='欢迎使用', focusRole='button', focusLabel='查看报表'),
+    ]
+
+    validate_plan([page], [operation], shots)
+
+
+def test_large_frontend_file_is_read_in_full(tmp_path):
+    from zipfile import ZipFile
+    from manual_jobs import source_catalog, read_sources, chunks
+
+    source = '界面组件' * 20000 + '末尾的导航入口'
+    with ZipFile(tmp_path / 'source.zip', 'w') as archive:
+        archive.writestr('src/main.vue', source)
+        archive.writestr('node_modules/example.js', 'ignored')
+    with ZipFile(tmp_path / 'source.zip') as archive:
+        files = read_sources(archive, source_catalog(archive))
+    assert list(files) == ['src/main.vue']
+    assert ''.join(entry['text'] for batch in chunks(files, 16000) for entry in batch) == source

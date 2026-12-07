@@ -116,6 +116,7 @@ def render_manual(template: Path, output: Path, project, basic, overview, module
                 border.append(edge)
             paragraph._p.get_or_add_pPr().insert_element_before(
                 border, 'w:shd', 'w:tabs', 'w:spacing', 'w:ind', 'w:jc')
+            doc.add_paragraph('请手动截图，预期路径：' + ' → '.join(['测试站点入口', *(step.label for step in shot.steps)]))
             label = f'图 {figure}  {shot.title}（待补截图，画面应显示「{shot.visibleText}」）'
         caption = doc.add_paragraph(label, style='Caption')
         caption.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -131,9 +132,9 @@ def render_manual(template: Path, output: Path, project, basic, overview, module
                 doc.add_paragraph(prose[page.id])
                 page_shot = shot_by_target.get((page.id, None))
                 if page_shot and page_shot.id not in images:
-                    doc.add_paragraph('计划路径：' + (' → '.join(x.label for x in page.steps) or '测试站点入口'))
+                    doc.add_paragraph('计划路径：' + (' → '.join(x.label for x in page_shot.steps) or '测试站点入口'))
                 else:
-                    doc.add_paragraph('进入路径：' + (' → '.join(x.label for x in page.steps) or '初始页面'))
+                    doc.add_paragraph('进入路径：' + (' → '.join(x.label for x in page_shot.steps) or '初始页面'))
                 picture(page)
                 for operation in (o for o in operations if o.pageId == page.id):
                     p = doc.add_paragraph()
