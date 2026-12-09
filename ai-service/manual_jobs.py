@@ -542,8 +542,10 @@ def router(auth, configured_model, model_chunks, model_object):
 
     async def compile_steps(job, target, paths):
         raw = await model(job, '编写访问脚本',
-            '结合全局路径，为目标编写从测试入口开始的完整只读点击脚本。初始页为空数组。'
-            '仅返回 {"steps":[]}。' + CLICK_SPEC, {'target': target, 'paths': paths})
+            '结合全局路径，为目标编写从测试入口开始的完整只读点击脚本。'
+            '首次编写时沿用 target.steps 的入口类型。仅当它为空数组时保留空数组，否则保留到达该页面所需的点击。'
+            '有 correction 时结合实时浏览器结果修正路径。仅返回 {"steps":[]}。' + CLICK_SPEC,
+            {'target': target, 'paths': paths})
         return Navigation.model_validate(raw).steps
 
     async def plan_shots(job, login):
@@ -603,9 +605,13 @@ def router(auth, configured_model, model_chunks, model_object):
         if len(pages) + len(plan.targets) > 240:
             raise ManualError('截图目标超过 240 项，请按模块拆分。')
         async def compile_page(page):
-            steps = await compile_steps(job, page.model_dump(), job.result['pages'])
-            if len(steps) > 12 or bool(steps) != bool(page.steps):
-                raise ManualError(f'「{page.title}」脚本与入口类型不一致。')
+            try:
+                steps = await compile_steps(job, page.model_dump(), job.result['pages'])
+            except (InvalidModelReply, ValidationError):
+                steps = None
+            if steps is None or len(steps) > 12 or bool(steps) != bool(page.steps):
+                event(job, 4, f'「{page.title}」编写的脚本未能沿用页面入口，按已分析路径在 Chrome 中验证。')
+                return page
             return page.model_copy(update={'steps': steps})
 
         event(job, 4, f'已汇总 {len(pages)} 条页面路径，正在并行编写只读访问脚本。')

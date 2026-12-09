@@ -227,7 +227,13 @@ def manual_response(task, data):
             return {'summary': '查阅项目资料和版本。'}
         case '编写访问脚本':
             assert len(data['paths']) == 3
-            return {'steps': data['target']['steps']}
+            target = data['target']
+            if 'correction' not in target:
+                if target['id'] == 'list':
+                    return {'steps': []}
+                if target['id'] == 'home':
+                    return {'steps': [navigate]}
+            return {'steps': target['steps']}
         case '重新解析导航路径':
             assert data['error'] and data['evidence']
             return {'path': '从测试入口按原导航重新进入，核对目标画面。'}
@@ -1128,6 +1134,10 @@ try:
     plan = request(office, 'GET', job_path + '/plan').json()
     expect(len(plan['shots']) == 6 and any(e['text'] == '截图计划已生成，正在打开测试站点。' for e in planned['events']),
            'the generated plan automatically starts browser capture')
+    page_paths = {shot['pageId']: shot['steps'] for shot in plan['shots'] if shot['operationId'] is None}
+    expect(page_paths['home'] == [] and page_paths['list'] == [{'role': 'button', 'label': '资料列表'}]
+           and sum('按已分析路径在 Chrome 中验证' in event['text'] for event in planned['events']) == 2,
+           'an unexpected empty or nonempty script falls back to its analyzed route and capture continues')
     expect(plan['skipped'] == planned['result']['skippedShots']
            and plan['skipped'][0]['operationId'] == 'log-detail'
            and any(o['id'] == 'log-detail' and not o['capture'] for o in planned['result']['operations']),
